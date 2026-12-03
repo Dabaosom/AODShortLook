@@ -1,0 +1,79 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Theos 并接管 Xcode 的 iOS SDK
+        run: |
+          set -e
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          SDKPATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDKVER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          mkdir -p "$THEOS/sdks"
+          ln -sfn "$SDKPATH" "$THEOS/sdks/iPhoneOS${SDKVER}.sdk"
+          echo "SDK = $SDKPATH ($SDKVER)"
+          xcodebuild -version
+          clang --version | head -2
+
+      - name: ldid 替身（adhoc codesign）
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/ldid" <<'EOF'
+          #!/bin/bash
+          # 极简 ldid 替代：忽略 -S/-M/-K 等开关，直接 adhoc 签名
+          files=()
+          for a in "$@"; do
+            case "$a" in
+              -*) ;;
+              *) files+=("$a") ;;
+            esac
+          done
+          rc=0
+          for f in "${files[@]}"; do
+            [ -f "$f" ] || continue
+            codesign -f -s - "$f" || rc=$?
+          done
+          exit $rc
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> $GITHUB_PATH
+
+      - name: 编译
+        run: |
+          set -o pipefail
+          make clean 2>/dev/null || true
+          make package FINALPACKAGE=1 PACKAGE_BUILDNAME=gha 2>&1 | tail -40
+
+      - name: 产物体检
+        run: |
+          set -e
+          DEB="$(ls -t packages/*.deb | head -1)"
+          echo "DEB=$DEB"
+          mkdir -p /tmp/inspect && dpkg-deb -x "$DEB" /tmp/inspect
+          DY="$(find /tmp/inspect -name 'AODShortLook.dylib' | head -1)"
+          echo "DYLIB=$DY"
+          lipo -info "$DY" || true
+          otool -hv "$DY" | tail -3
+          echo "--- 依赖"
+          otool -L "$DY"
+          echo "--- PAC 指令抽样"
+          otool -tvV "$DY" | grep -c -E 'pacibsp|retab|autia|autib' || true
+          echo "--- 包内容"
+          dpkg-deb -c "$DEB" | sed 's/  */ /g' | cut -d' ' -f6-
+          echo "DEB_NAME=$(basename $DEB)" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: packages/*.deb
